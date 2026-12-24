@@ -19,15 +19,15 @@
 // File offsets use unsigned long long / std::streamoff end-to-end so multi-GB
 // files page correctly (no 32-bit truncation).
 //
-// HOST LIMITATION (documented, no host change):
-//   * The Windows build pruned its per-file tracker on NPPN_FILECLOSED. The
-//     macOS host never fires NPPN_FILECLOSED, so trackers are reconciled lazily
-//     instead (a closed tab simply stops matching the current bufferID, and a
-//     reopened/replaced buffer overwrites any stale tracker that reuses its id).
-//   * Plugin command shortcuts (_pShKey) are ignored by the host, and Alt+Arrow
-//     collides with macOS word/line motion — so the original Alt+←/→/↑/↓ page
-//     shortcuts are dropped; navigation is via the toolbar, menu, and the
-//     floating paging panel (which carries Prev / Next / Start / End buttons).
+// HOST NOTES (no host change):
+//   * Trackers are pruned on NPPN_FILECLOSED (the host fires it on every
+//     version we support), exactly like the Windows build; buffer ids are
+//     editor POINTERS on macOS, so they are kept as intptr_t end-to-end and a
+//     recycled pointer additionally overwrites any stale tracker on open.
+//   * Hosts >= 1.1.4 honour _pShKey (Cmd/Ctrl chords), but the original
+//     Alt+←/→/↑/↓ page shortcuts collide with macOS word/line motion — so no
+//     default shortcuts are bound; navigation is via the toolbar, menu, and
+//     the floating paging panel (Prev / Next / Start / End buttons).
 
 #include "NppPluginInterfaceMac.h"
 #include "Scintilla.h"
@@ -185,7 +185,7 @@ struct Configuration {
 };
 
 Configuration gConfig;
-int           gConfigBufferID = 0;   // bufferID of the opened bigfile.conf tab
+intptr_t      gConfigBufferID = 0;   // bufferID of the opened bigfile.conf tab
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Scintilla / Npp helpers
@@ -202,8 +202,9 @@ intptr_t sci(NppHandle h, uint32_t msg, u64 wp = 0, intptr_t lp = 0) {
     return nppData._sendMessage(h, msg, (uintptr_t)wp, lp);
 }
 
-int currentBufferID() {
-    return (int)nppData._sendMessage(nppData._nppHandle, NPPM_GETCURRENTBUFFERID, 0, 0);
+// Buffer ids are EditorView pointers on macOS — keep the full width.
+intptr_t currentBufferID() {
+    return (intptr_t)nppData._sendMessage(nppData._nppHandle, NPPM_GETCURRENTBUFFERID, 0, 0);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -217,7 +218,7 @@ struct FileTracker {
     u64   file_size_bytes  = 0;    // 64-bit: multi-GB files
     u64   file_size_left   = 0;
     bool  is_Binary        = false;
-    int   bufferID         = 0;
+    intptr_t bufferID      = 0;   // editor pointer — never truncate to int
     std::string typeName;          // "" => treat as TEXT
     NppHandle scintilla    = 0;
 
@@ -303,7 +304,7 @@ struct FileTracker {
 
 std::vector<FileTracker> ftv;   // live trackers (one per chunk-mode tab)
 
-int recordIndexForBuffer(int bufferID) {
+int recordIndexForBuffer(intptr_t bufferID) {
     for (size_t i = 0; i < ftv.size(); ++i)
         if (ftv[i].bufferID == bufferID) return (int)i;
     return -1;
@@ -447,12 +448,26 @@ void refreshPanel(const FileTracker *ft) {
 // current call stack unwinds. We therefore split: request the new tab, then
 // finish (capture bufferID + load page 1 + show panel) in a follow-up main-queue
 // block that is guaranteed to run AFTER the new-tab block (FIFO ordering).
-void openBigFileChunked(const std::string &path) {
-    // Ask the host to create a new document tab.
-    nppData._sendMessage(nppData._nppHandle, NPPM_MENUCOMMAND, 0, IDM_FILE_NEW);
+void finishOpenChunked(const std::string &path, intptr_t prevBuf, int attempt);
 
+void openBigFileChunked(const std::string &path) {
+    // Ask the host to create a new document tab, then finish once the CURRENT
+    // BUFFER actually changed — filling "whatever is current" could otherwise
+    // SCI_SETTEXT over the user's document if the host needs more than one
+    // main-queue hop to create the tab.
+    intptr_t prevBuf = currentBufferID();
+    nppData._sendMessage(nppData._nppHandle, NPPM_MENUCOMMAND, 0, IDM_FILE_NEW);
+    finishOpenChunked(path, prevBuf, 0);
+}
+
+void finishOpenChunked(const std::string &path, intptr_t prevBuf, int attempt) {
     std::string captured = path;
     dispatch_async(dispatch_get_main_queue(), ^{
+        intptr_t cur = currentBufferID();
+        if (cur == prevBuf || cur == 0) {
+            if (attempt < 20) finishOpenChunked(captured, prevBuf, attempt + 1);
+            return;   // give up silently rather than stomp the user's tab
+        }
         FileTracker ft;
         ft.filename        = captured;
         ft.page_num_current = 1;
@@ -475,7 +490,7 @@ void openBigFileChunked(const std::string &path) {
         ft.updateBuffer(true);
 
         // Replace any stale tracker that happens to share this bufferID
-        // (host never fires NPPN_FILECLOSED — see header note), else append.
+        // (belt-and-braces beside the FILECLOSED pruning), else append.
         int existing = recordIndexForBuffer(ft.bufferID);
         if (existing >= 0) ftv[existing] = ft;
         else               ftv.push_back(ft);
@@ -568,7 +583,7 @@ void setCommand(int index, const char *name, PFUNCPLUGINCMD fn) {
     strncpy(funcItem[index]._itemName, name, NPP_MENU_ITEM_SIZE - 1);
     funcItem[index]._pFunc     = fn;
     funcItem[index]._init2Check = false;
-    funcItem[index]._pShKey    = nullptr;   // host ignores _pShKey; see header note
+    funcItem[index]._pShKey    = nullptr;   // no defaults; see header note
 }
 
 // Register all five toolbar icons (open / back / forward / start / end). Each
@@ -627,17 +642,30 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *n) {
 
         case NPPN_FILESAVED: {
             // If the user saved bigfile.conf, reload settings (Windows parity).
-            int sci_bufferId = (int)n->nmhdr.idFrom;
-            if (gConfigBufferID != 0 && sci_bufferId == gConfigBufferID)
+            intptr_t bufId = (intptr_t)n->nmhdr.idFrom;
+            if (gConfigBufferID != 0 && bufId == gConfigBufferID)
                 gConfig.load();
             break;
         }
 
         case NPPN_BUFFERACTIVATED: {
             // Refresh the paging panel for the activated tab (if it's a bigfile).
-            int sci_bufferId = (int)n->nmhdr.idFrom;
-            int idx = recordIndexForBuffer(sci_bufferId);
+            int idx = recordIndexForBuffer((intptr_t)n->nmhdr.idFrom);
             refreshPanel(idx >= 0 ? &ftv[idx] : nullptr);
+            break;
+        }
+
+        case NPPN_FILECLOSED: {
+            // Prune the tracker for a closed tab (Windows parity; buffer
+            // pointers can be recycled by a later allocation).
+            intptr_t bufId = (intptr_t)n->nmhdr.idFrom;
+            int idx = recordIndexForBuffer(bufId);
+            if (idx >= 0) {
+                ftv.erase(ftv.begin() + idx);
+                if (currentBufferID() == bufId || recordIndexForBuffer(currentBufferID()) < 0)
+                    refreshPanel(nullptr);
+            }
+            if (gConfigBufferID == bufId) gConfigBufferID = 0;
             break;
         }
 
